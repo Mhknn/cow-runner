@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Cow Runner</title>
+<style>
+  html, body { margin:0; padding:0; background:#0e0e0e; height:100%; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+  .wrap { display:flex; align-items:center; justify-content:center; height:100%; }
+  canvas { background:#222; border: 6px solid transparent; border-radius:16px; box-shadow: 0 10px 30px rgba(0,0,0,.5); }
+  .hud { position: fixed; top: 10px; left: 0; right: 0; display:flex; gap:12px; justify-content: center; pointer-events:none; }
+  .pill { background:rgba(0,0,0,.6); color:#fff; padding:6px 12px; border-radius:12px; font-weight:700; letter-spacing:.3px; }
+  .controls { position: fixed; bottom: 16px; left: 0; right: 0; display:flex; gap:12px; justify-content:center; }
+  .btn { user-select:none; border:none; border-radius:14px; padding:14px 18px; font-size:18px; font-weight:700; background:#222; color:#fff; box-shadow:0 6px 18px rgba(0,0,0,.35); }
+  .btn:active { transform: translateY(1px); }
+  .overlay { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; }
+  .card { width:min(420px, 92vw); background:#181818; color:#fff; border-radius:18px; padding:16px; box-shadow: 0 12px 40px rgba(0,0,0,.6); text-align:center; }
+  .card h1 { margin:6px 0 8px; font-size:24px; }
+
+  /* Boost gauge */
+  .boost { display:flex; align-items:center; gap:8px; }
+  #boostBar { width:120px; height:10px; background:rgba(255,255,255,.15); border-radius:999px; overflow:hidden; }
+  #boostFill { height:100%; width:100%; background:#40c4ff; }
+
+
+  /* How to Play box */
+  #howToPlay {margin-top:15px; background:rgba(0,0,0,0.6); color:white; padding:10px 14px;
+    border-radius:10px; font-size:14px; line-height:1.4; text-align:left; width:max-content;
+    max-width:90%; margin-left:auto; margin-right:auto;}
+  #howToPlay h3 {margin:0 0 6px 0; font-size:15px; text-align:center;}
+
+</style>
+</head>
+<body>
+<div class="wrap">
+  <canvas id="game" width="420" height="740"></canvas>
+</div>
+
+<div class="hud">
+  <div class="pill" id="score">Score: 0</div>
+  <div class="pill" id="level">LV: 1</div>
+
+<div class="pill boost" id="boostWrap"><span>Boost</span><div id="boostBar"><div id="boostFill"></div></div></div>
+
+</div>
+
+<div class="controls" id="touchCtrls" aria-hidden="true">
+  <button class="btn" id="leftBtn">⟵</button>
+  <button class="btn" id="rightBtn">⟶</button>
+</div>
+
+<div class="overlay" id="overlay">
+  <div class="card">
+    <h1>🐮 Cow Runner</h1>
+    <div id="howToPlay"><h3>How to Play</h3><div>&larr; &rarr; or A / D — Move</div><div>&uarr; or W — Boost</div><div>Enter — Start / Restart</div></div><button class="btn" id="startBtn">Start</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+
+  // Lanes & road
+  const laneCount = 4;
+  const laneW = (W - 60) / laneCount; // leave side grass
+  const roadX = 30;
+  const lanes = Array.from({length: laneCount}, (_, i) => roadX + laneW * (i + 0.5));
+
+  // State
+  let running = false, gameOver = false;
+  let score = 0, speed = 3, tick = 0, spawnClock = 0, dashOffset = 0;
+  let lvl = 1;
+  const rampDelay = 210; // ~3.5s @60fps
+
+  const cow = { lane: 1, y: H - 120, size: 44 };
+  const items = [];   // collectibles & obstacles
+  const trees = [];   // {side:'L'|'R', y, size, color}
+  const popups = [];  // score popups {x,y,text,life}
+
+  // UI
+  const scoreEl = document.getElementById('score');
+  const levelEl = document.getElementById('level');
+  const overlay = document.getElementById('overlay');
+  const startBtn = document.getElementById('startBtn');
+  const leftBtn = document.getElementById('leftBtn');
+  const rightBtn = document.getElementById('rightBtn');
+  const touchCtrls = document.getElementById('touchCtrls');
+  function obstacleBiasForLevel(l){
+    if (l < 7) return 0.35;                 // gentle early
+    if (l <= 10) return 0.35 + (l-7)*0.12;  // ramp up between 7-10 (to ~0.71)
+    return Math.min(0.92, 0.71 + (l-10)*0.06); // after 10, gets very hard
+  }
+  function spawnIntervalForLevel(l, spd){
+    if (l < 7) {
+      return Math.max(18, 64 - Math.min(32, spd*2.8 + l*1.2)); // calmer
+    } else if (l <= 10) {
+      return Math.max(10, 60 - Math.min(48, spd*4.5 + (l-7)*4)); // ramps 7-10
+    } else {
+      return Math.max(5, 58 - Math.min(56, spd*6.5 + (l-10)*6)); // very hard after 10
+    }
+  }
+
+  const boostFill = document.getElementById('boostFill');
+  let boost = 100, boostHeld = false;
+  const boostMax = 100, boostDrain = 1.8, boostRegen = 0.9, boostBonus = 7;
+
+  // Audio
+  let audioCtx = null;
+  function ensureAudio() { if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+  function beep(freq=880, duration=0.08, type='sine', gain=0.08){
+    if (!audioCtx) return;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type; o.frequency.value = freq; g.gain.value = gain;
+    o.connect(g); g.connect(audioCtx.destination); o.start();
+    setTimeout(() => { o.stop(); }, duration*1000);
+  }
+  function sfxPickup(){ ensureAudio(); beep(1040,0.06,'sine',0.09); setTimeout(()=>beep(1560,0.06,'sine',0.07),50); }
+  function sfxHit(){ ensureAudio(); beep(220,0.15,'square',0.1); setTimeout(()=>beep(110,0.12,'square',0.08),120); }
+  function sfxMoo(){ ensureAudio(); beep(180,0.2,'sawtooth',0.06); setTimeout(()=>beep(140,0.2,'sawtooth',0.05),180); }
+
+  function reset(){
+    running = true; gameOver = false;
+    score = 0; speed = 3; tick = 0; spawnClock = 0; dashOffset = 0; lvl = 1;
+    cow.lane = 1; cow.y = H - 120;
+    items.length = 0; trees.length = 0; popups.length = 0; boost = boostMax; boostHeld = false;
+  }
+
+  // Drawing
+  function drawRoad(){
+    // Grass
+    ctx.fillStyle = '#1b5e20';
+    ctx.fillRect(0,0,roadX,H);
+    ctx.fillRect(W-roadX,0,roadX,H);
+
+    // Asphalt
+    ctx.fillStyle = '#303030';
+    ctx.fillRect(roadX,0,W-2*roadX,H);
+
+    // Yellow borders
+    ctx.fillStyle = '#ffd600';
+    ctx.fillRect(roadX-6,0,6,H);
+    ctx.fillRect(W-roadX,0,6,H);
+
+    // Center dashed lane lines (moving)
+    ctx.strokeStyle = '#eaeaea';
+    ctx.lineWidth = 6;
+    ctx.setLineDash([26, 26]);
+    ctx.lineDashOffset = -dashOffset;
+    for(let i=1; i<laneCount; i++){
+      const x = roadX + i*laneW;
+      ctx.beginPath();
+      ctx.moveTo(x,0);
+      ctx.lineTo(x,H);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+  }
+
+  function drawTree(side, cy, size, color){
+    const cx = side === 'L' ? roadX/2 : W - roadX/2;
+    // canopy
+    ctx.beginPath(); ctx.arc(cx, cy, size, 0, Math.PI*2);
+    ctx.fillStyle = color; ctx.fill();
+    ctx.strokeStyle = '#1b5e20'; ctx.lineWidth = 2; ctx.stroke();
+    // trunk
+    ctx.fillStyle = '#8B4513';
+    ctx.fillRect(cx - size*0.18, cy + size*0.6, size*0.36, size*0.8);
+  }
+
+  function drawCow(){
+    const x = lanes[cow.lane];
+    ctx.font = cow.size + 'px Arial';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('🐮', x, cow.y);
+  }
+
+  function roundRect(x,y,w,h,r){
+    ctx.beginPath();
+    ctx.moveTo(x+r,y);
+    ctx.arcTo(x+w,y,x+w,y+h,r);
+    ctx.arcTo(x+w,y+h,x,y+h,r);
+    ctx.arcTo(x,y+h,x,y,r);
+    ctx.arcTo(x,y,x+w,y,r);
+    ctx.closePath();
+  }
+
+  function drawHay(cx, cy, s){
+    const w = s*1.2, h = s*0.8, x = cx - w/2, y = cy - h/2;
+    ctx.fillStyle = '#f4d03f'; roundRect(x,y,w,h,8); ctx.fill();
+    ctx.strokeStyle = '#b7950b'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x+w*0.33, y); ctx.lineTo(x+w*0.33, y+h);
+    ctx.moveTo(x+w*0.66, y); ctx.lineTo(x+w*0.66, y+h); ctx.stroke();
+  }
+
+  // Triangular cone obstacle
+  function drawCone(cx, cy, s){
+    const w = s*1.1, h = s*1.1;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - h/2);
+    ctx.lineTo(cx - w/2, cy + h/2);
+    ctx.lineTo(cx + w/2, cy + h/2);
+    ctx.closePath();
+    ctx.fillStyle = '#e53935'; ctx.fill();
+    // stripe
+    ctx.strokeStyle = '#ffcdd2'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(cx - w*0.35, cy + h*0.1); ctx.lineTo(cx + w*0.35, cy + h*0.1); ctx.stroke();
+    // base
+    ctx.fillStyle = '#b71c1c'; ctx.fillRect(cx - w*0.6, cy + h*0.45, w*1.2, 5);
+  }
+
+  function drawItems(){
+    items.forEach(it => {
+      const x = lanes[it.lane];
+      if (it.type === 'hay') drawHay(x, it.y, it.size);
+      else drawCone(x, it.y, it.size);
+    });
+  }
+
+  function updateItems(){
+    for (let i = items.length - 1; i >= 0; i--) {
+      items[i].y += speed;
+      if (items[i].y > H + 80) items.splice(i,1);
+    }
+  }
+
+  function spawnItem(){
+    const lane = Math.floor(Math.random()*laneCount);
+    const type = Math.random() < 0.58 ? 'hay' : 'obs'; // slightly more obstacles later via ramp
+    const size = 34;
+    items.push({ lane, y: -40, type, size });
+  }
+
+  function spawnTree(){
+    const tones = ['#2E7D32','#388E3C','#43A047'];
+    const sizeL = 14 + Math.random()*7;
+    const sizeR = 14 + Math.random()*7;
+    trees.push({ side:'L', y:-20, size:sizeL, color:tones[(Math.random()*tones.length)|0] });
+    trees.push({ side:'R', y:-20, size:sizeR, color:tones[(Math.random()*tones.length)|0] });
+  }
+
+  function updateTrees(){
+    for(let i=trees.length-1;i>=0;i--){
+      trees[i].y += speed;
+      drawTree(trees[i].side, trees[i].y, trees[i].size, trees[i].color);
+      if (trees[i].y > H+40) trees.splice(i,1);
+    }
+  }
+
+  function collide(ax, ay, ar, bx, by, br){
+    const dx = ax - bx, dy = ay - by;
+    return dx*dx + dy*dy <= (ar+br)*(ar+br);
+  }
+
+  function addPopup(x,y,text){
+    popups.push({x,y,text,life:40});
+  }
+  function drawPopups(){
+    for(let i=popups.length-1;i>=0;i--){
+      const p = popups[i];
+      p.y -= 0.8; p.life--;
+      ctx.globalAlpha = Math.max(0, p.life/40);
+      ctx.font = '16px Arial'; ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillStyle = '#fff';
+      ctx.fillText(p.text, p.x, p.y);
+      ctx.globalAlpha = 1;
+      if (p.life<=0) popups.splice(i,1);
+    }
+  }
+
+  function checkCollisions(){
+    const cx = lanes[cow.lane], cy = cow.y, cr = 22;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      const ix = lanes[it.lane];
+      const ir = it.type === 'hay' ? 16 : 20;
+      if (collide(cx, cy, cr, ix, it.y, ir)) {
+        if (it.type === 'hay') {
+          score += 10;
+          addPopup(ix, it.y - 10, '+10');
+          sfxPickup();
+          items.splice(i,1);
+        } else {
+          running = false;
+          gameOver = true;
+          sfxHit(); setTimeout(sfxMoo, 120);
+          showGameOver();
+          break;
+        }
+      }
+    }
+  }
+
+  function showGameOver(){
+    overlay.style.display = 'flex';
+    overlay.innerHTML = `
+      <div class="card">
+        <h1>Game Over</h1>
+        <p>Score: <b>${score}</b></p>
+        <button class="btn" id="restartBtn">Restart</button>
+      </div>
+    `;
+    document.getElementById('restartBtn').onclick = () => {
+      overlay.style.display = 'none';
+      reset();
+      loop();
+    };
+  }
+
+  // Extreme difficulty ramp after delay
+  function difficulty(){
+    if (tick <= rampDelay) return 3;
+    const t = tick - rampDelay;
+    // ramps very quickly; reaches high speeds within seconds
+    const timeBoost = Math.min(20, t / 280);   // even faster ramp
+    const scoreBoost = Math.min(8, score / 150);
+    const newLvl = 1 + Math.floor((timeBoost + scoreBoost) / 1.3);
+    if (newLvl !== lvl) { lvl = Math.max(1, newLvl); levelEl.textContent = 'LV: ' + lvl; }
+    return 3 + timeBoost + scoreBoost;
+  }
+
+  function loop(){
+    if (!running) return;
+    tick++; spawnClock++;
+    const base = difficulty();
+    // boost mechanics
+    if (boostHeld && boost > 0) { boost = Math.max(0, boost - boostDrain); speed = base + boostBonus; }
+    else { boost = Math.min(boostMax, boost + boostRegen); speed = base; }
+    // update gauge
+    boostFill.style.width = (boost/boostMax*100).toFixed(0) + '%';
+    dashOffset += speed * 1.0;
+
+    ctx.clearRect(0,0,W,H);
+    drawRoad();
+    updateTrees();
+    drawCow();
+    updateItems();
+    drawItems();
+    checkCollisions();
+    drawPopups();
+
+    // spawn cadence — becomes very dense quickly
+    const baseInterval = spawnIntervalForLevel(lvl, speed);
+    if (spawnClock >= Math.max(4, baseInterval)) {
+      spawnClock = 0;
+      // Increase chance of obstacles as difficulty rises
+      if (Math.random() < Math.min(0.95, 0.55 + lvl*0.03)) {
+        // force spawn; adjust type bias toward obstacles as difficulty increases
+        const lane = Math.floor(Math.random()*laneCount);
+        const bias = Math.min(0.6, 0.45 + lvl*0.015); // reduced obstacle bias
+        const type = Math.random() < bias ? 'obs' : 'hay';
+        items.push({ lane, y:-40, type, size:34 });
+      } else {
+        spawnItem();
+      }
+    }
+
+    if (tick % 38 === 0) spawnTree();
+    if (tick % 60 === 0) score += 1;
+
+    scoreEl.textContent = 'Score: ' + score;
+    requestAnimationFrame(loop);
+  }
+
+  function moveLeft(){ if (cow.lane > 0) cow.lane--; }
+  function moveRight(){ if (cow.lane < laneCount - 1) cow.lane++; }
+
+  // input
+  
+  
+  window.addEventListener('keydown', (e) => {
+    // Start the game with Enter on start screen
+    if (!running && !gameOver && e.key === 'Enter') {
+      overlay.style.display = 'none';
+      ensureAudio();
+      reset();
+      loop();
+      return;
+    }
+    // Restart with Enter on Game Over
+    if (gameOver && e.key === 'Enter') {
+      overlay.style.display = 'none';
+      reset();
+      loop();
+      return;
+    }
+    if (e.key === 'ArrowLeft' || e.key.toLowerCase() === 'a') { ensureAudio(); moveLeft(); }
+    if (e.key === 'ArrowRight' || e.key.toLowerCase() === 'd') { ensureAudio(); moveRight(); }
+    if (e.key === 'ArrowUp' || e.key.toLowerCase() === 'w') { ensureAudio(); boostHeld = true; }
+  });
+
+  window.addEventListener('keyup', (e) => {
+    if (e.key === 'ArrowUp' || e.key.toLowerCase() === 'w') { boostHeld = false; }
+  });
+
+  leftBtn.addEventListener('click', () => { ensureAudio(); moveLeft(); });
+  rightBtn.addEventListener('click', () => { ensureAudio(); moveRight(); });
+
+  // swipe
+  let tStart = null;
+  canvas.addEventListener('touchstart', (e)=>{ tStart = e.touches[0].clientX; ensureAudio(); }, {passive:true});
+  canvas.addEventListener('touchend', (e)=>{
+    if (tStart === null) return;
+    const dx = e.changedTouches[0].clientX - tStart;
+    if (dx < -20) moveLeft();
+    if (dx > 20) moveRight();
+    tStart = null;
+  }, {passive:true});
+
+  function showBtns(){ touchCtrls.style.display = (window.innerWidth < 640 || window.innerHeight < 780) ? 'flex' : 'none'; }
+  showBtns(); window.addEventListener('resize', showBtns);
+
+  
+  window.addEventListener('keydown', (e) => {
+    if (gameOver && e.key === 'Enter') {
+      overlay.style.display = 'none';
+      reset();
+      loop();
+    }
+  });
+
+  startBtn.onclick = () => {
+    overlay.style.display = 'none';
+    ensureAudio();
+    reset();
+    loop();
+  };
+})();
+</script>
+</body>
+</html>
